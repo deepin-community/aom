@@ -1,0 +1,123 @@
+From: James Zern <jzern@google.com>
+Date: Thu, 1 May 2025 13:49:30 -0700
+Subject: add more spatial/temporal layer validation
+Origin: upstream, https://aomedia.googlesource.com/aom/+/30eb74d957ee19860f3f1e0b3ab4827136da1017
+Bug-Debian: https://bugs.debian.org/1140428
+Applied-Upstream: 3.13.0
+Reviewed-by: Aron Xu <aron@debian.org>
+Last-Update: 2026-08-04
+Description: Validate the SVC spatial/temporal layer counts
+ 3.12.1 accepts any value for the number of spatial and temporal layers:
+ AOME_SET_NUMBER_SPATIAL_LAYERS only rejects values above
+ MAX_NUM_SPATIAL_LAYERS, and AV1E_SET_SVC_PARAMS stores the caller's counts
+ before performing any validation. Out-of-range counts then propagate into
+ fixed-size arrays. Verified on 3.12.1 under AddressSanitizer:
+ .
+  * AOME_SET_NUMBER_SPATIAL_LAYERS(0) gives a heap-buffer-overflow write in
+    init_seq_coding_tools() (operating_point_idc[], MAX_NUM_OPERATING_POINTS
+    is 32), reached via av1_change_config_seq() from update_encoder_cfg().
+  * AV1E_SET_SVC_PARAMS with number_spatial_layers = 5 gives an invalid read
+    in av1_free_svc_cyclic_refresh(); av1_init_layer_context() has by then
+    written past downsample_filter_type[] and drop_spatial_layer[], both
+    AOM_MAX_SS_LAYERS (4) entries.
+ .
+ Reject counts outside [1, MAX_NUM_SPATIAL_LAYERS] and
+ [1, MAX_NUM_TEMPORAL_LAYERS] in both controls, and turn the fixed-SVC-mode
+ layer count assert in av1_set_svc_fixed_mode() into an aom_internal_error(),
+ since assert() is compiled out in Debian builds.
+ .
+ This is not one of the four CVEs above and is not a regression from them;
+ both crashes reproduce identically on unpatched 3.12.1. It is included
+ because patch 0004 derives its layer id bound from these counts, so the
+ counts themselves need to be trustworthy.
+ .
+ The patch is taken from upstream with the test/encode_api_test.cc hunk
+ dropped, since debian/rules configures with -DENABLE_TESTS=0. The remaining
+ hunks apply to 3.12.1 with line offsets only.
+--- a/aom/aomcx.h
++++ b/aom/aomcx.h
+@@ -315,6 +315,10 @@ enum aome_enc_control_id {
+ 
+   /*!\brief Codec control function to set number of spatial layers, int
+    * parameter
++   *
++   * Valid range:
++   *   \li When using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, #AOM_MAX_SS_LAYERS]
++   *   \li When \em not using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, 3]
+    */
+   AOME_SET_NUMBER_SPATIAL_LAYERS = 27,
+ 
+@@ -1738,8 +1742,20 @@ typedef struct aom_svc_layer_id {
+  *
+  */
+ typedef struct aom_svc_params {
+-  int number_spatial_layers;                 /**< Number of spatial layers */
+-  int number_temporal_layers;                /**< Number of temporal layers */
++  /*!Number of spatial layers
++   *
++   * Valid range:
++   *   \li When using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, #AOM_MAX_SS_LAYERS]
++   *   \li When \em not using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, 3]
++   */
++  int number_spatial_layers;
++  /*!Number of temporal layers
++   *
++   * Valid range:
++   *   \li When using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, #AOM_MAX_TS_LAYERS]
++   *   \li When \em not using #AV1E_SET_SVC_REF_FRAME_CONFIG: [1, 3]
++   */
++  int number_temporal_layers;
+   int max_quantizers[AOM_MAX_LAYERS];        /**< Max Q for each layer */
+   int min_quantizers[AOM_MAX_LAYERS];        /**< Min Q for each layer */
+   int scaling_factor_num[AOM_MAX_SS_LAYERS]; /**< Scaling factor-numerator */
+--- a/av1/av1_cx_iface.c
++++ b/av1/av1_cx_iface.c
+@@ -3806,7 +3806,12 @@ static aom_codec_err_t ctrl_set_spatial_
+ static aom_codec_err_t ctrl_set_number_spatial_layers(aom_codec_alg_priv_t *ctx,
+                                                       va_list args) {
+   const int number_spatial_layers = va_arg(args, int);
+-  if (number_spatial_layers > MAX_NUM_SPATIAL_LAYERS)
++  // Note svc.use_flexible_mode is set by AV1E_SET_SVC_REF_FRAME_CONFIG. When
++  // it is false (the default) the actual limit is 3 for both spatial and
++  // temporal layers. Given the order of these calls are unpredictable the
++  // final check is deferred until encoder_encode() (av1_set_svc_fixed_mode()).
++  if (number_spatial_layers <= 0 ||
++      number_spatial_layers > MAX_NUM_SPATIAL_LAYERS)
+     return AOM_CODEC_INVALID_PARAM;
+   ctx->ppi->number_spatial_layers = number_spatial_layers;
+   // update_encoder_cfg() is somewhat costly and this control may be called
+@@ -3840,6 +3845,16 @@ static aom_codec_err_t ctrl_set_svc_para
+   AV1_COMP *const cpi = ppi->cpi;
+   aom_svc_params_t *const params = va_arg(args, aom_svc_params_t *);
+   int64_t target_bandwidth = 0;
++  // Note svc.use_flexible_mode is set by AV1E_SET_SVC_REF_FRAME_CONFIG. When
++  // it is false (the default) the actual limit is 3 for both spatial and
++  // temporal layers. Given the order of these calls are unpredictable the
++  // final check is deferred until encoder_encode() (av1_set_svc_fixed_mode()).
++  if (params->number_spatial_layers <= 0 ||
++      params->number_spatial_layers > MAX_NUM_SPATIAL_LAYERS ||
++      params->number_temporal_layers <= 0 ||
++      params->number_temporal_layers > MAX_NUM_TEMPORAL_LAYERS) {
++    return AOM_CODEC_INVALID_PARAM;
++  }
+   ppi->number_spatial_layers = params->number_spatial_layers;
+   ppi->number_temporal_layers = params->number_temporal_layers;
+   cpi->svc.number_spatial_layers = params->number_spatial_layers;
+--- a/av1/encoder/svc_layercontext.c
++++ b/av1/encoder/svc_layercontext.c
+@@ -477,9 +477,13 @@ void av1_set_svc_fixed_mode(AV1_COMP *co
+   RTC_REF *const rtc_ref = &cpi->ppi->rtc_ref;
+   int i;
+   assert(svc->use_flexible_mode == 0);
++  assert(svc->number_spatial_layers >= 1 && svc->number_temporal_layers >= 1);
+   // Fixed SVC mode only supports at most 3 spatial or temporal layers.
+-  assert(svc->number_spatial_layers >= 1 && svc->number_spatial_layers <= 3 &&
+-         svc->number_temporal_layers >= 1 && svc->number_temporal_layers <= 3);
++  if (svc->number_spatial_layers > 3 || svc->number_temporal_layers > 3) {
++    aom_internal_error(&cpi->ppi->error, AOM_CODEC_INVALID_PARAM,
++                       "Invalid number of spatial/temporal layers for fixed "
++                       "SVC mode (max: 3)");
++  }
+   rtc_ref->set_ref_frame_config = 1;
+   int superframe_cnt = svc->current_superframe;
+   // Set the reference map buffer idx for the 7 references:
