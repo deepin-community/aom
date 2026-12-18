@@ -1,4 +1,6 @@
 0001-doc-Use-libjs-mathjax-rather-than-cloudflare-copy.patch
 0002-use-system-libyuv.patch
 0003-use-system-libwebm.patch
-CVE-2026-56211.patch
+0004-CVE-2026-56209-56210-56211-svc-layer-id-bounds-check.patch
+0005-CVE-2026-56208-lap-stats-buffer-overflow.patch
+0006-svc-add-more-spatial-temporal-layer-validation.patch
